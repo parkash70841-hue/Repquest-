@@ -5,7 +5,7 @@ from flask import current_app, g
 
 
 def _database_path():
-    path = os.environ.get("DATABASE_PATH", "instance/gymlevels.db")
+    path = os.environ.get("DATABASE_PATH", "instance/repquest.db")
     return Path(path)
 
 
