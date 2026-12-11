@@ -5,11 +5,12 @@ from mimetypes import guess_type
 from flask import Flask, Response, abort, flash, redirect, request, url_for
 from flask.templating import render_template
 from jinja2 import DictLoader
+from markupsafe import escape
 from flask_login import (
     LoginManager, UserMixin, current_user, login_required,
     login_user, logout_user
 )
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFError, CSRFProtect
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from database import close_db, get_db, init_db
@@ -20,8 +21,22 @@ TEMPLATES = {'auth.html': '{% extends "base.html" %}\n{% block title %}{{ \'Crea
 STATIC_ASSETS = {'css/style.css': "\n:root{color-scheme:dark;--bg:#09090d;--panel:#121218;--panel2:#181820;--line:#292932;--text:#f4f4f6;--muted:#92929f;--red:#ff304b;--red2:#b90e2b;--gold:#ffca73}\n*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -20%,#2b1019 0,transparent 42%),var(--bg);color:var(--text);font-family:Inter,system-ui,sans-serif;overflow-x:hidden}.ambient{position:fixed;pointer-events:none;filter:blur(90px);opacity:.12;z-index:0;border-radius:50%}.ambient-one{width:220px;height:220px;background:#ff2445;top:20%;left:-160px}.ambient-two{width:180px;height:180px;background:#a50b2c;right:-130px;top:58%}.topbar,.page,.footer{position:relative;z-index:1}.topbar{height:66px;padding:0 max(20px,calc((100% - 1060px)/2));display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff0d;background:#09090dcc;backdrop-filter:blur(16px)}.brand{display:flex;align-items:center;gap:10px;color:#fff;text-decoration:none;font-weight:900;letter-spacing:1.5px;font-size:14px}.brand-mark{display:grid;place-items:center;width:29px;height:29px;background:linear-gradient(145deg,var(--red),#8c0922);clip-path:polygon(0 0,100% 0,100% 78%,50% 100%,0 78%);font-family:'Barlow Condensed';font-size:21px}.accent{color:var(--red)}.top-user{display:flex;align-items:center;gap:9px;font-size:12px;color:#ccc}.online-dot,.pulse{display:inline-block;width:7px;height:7px;border-radius:50%;background:#ff3854;box-shadow:0 0 12px #ff3854}.logout-form{margin-left:8px}.text-button{border:0;background:none;color:#aaa;text-decoration:none;font:600 12px Inter;cursor:pointer}.text-button:hover{color:#fff}.page{width:min(100% - 36px,960px);margin:0 auto;min-height:calc(100vh - 116px);padding:46px 0 64px}.footer{text-align:center;color:#555563;font-size:9px;letter-spacing:2px;padding:18px 10px 24px}.footer span{color:var(--red);padding:0 5px}.hero{max-width:720px;margin:38px auto 0;text-align:center}.eyebrow{font-size:9px;font-weight:800;letter-spacing:2.1px;color:#aaaab5}.hero h1,.auth-heading h1,.dashboard-head h1{font:900 clamp(48px,10vw,86px)/.9 'Barlow Condensed',Impact,sans-serif;letter-spacing:1px;margin:22px 0 16px}.gradient-text{background:linear-gradient(100deg,#ff6477 0%,#ff304b 48%,#a90829 100%);-webkit-background-clip:text;background-clip:text;color:transparent}.hero-copy{max-width:480px;margin:0 auto;color:var(--muted);font-size:14px;line-height:1.8}.hero-actions{display:flex;justify-content:center;gap:12px;margin:27px 0 34px}.button{min-height:46px;padding:0 20px;display:inline-flex;align-items:center;justify-content:center;gap:16px;border-radius:7px;text-decoration:none;font-size:12px;font-weight:800;letter-spacing:.3px;cursor:pointer;border:1px solid transparent}.button.primary{color:#fff;background:linear-gradient(110deg,#ff3d57,#c00e31);box-shadow:0 8px 24px #e21b3b24}.button.primary:hover{filter:brightness(1.12);transform:translateY(-1px)}.button.secondary{color:#ddd;background:#17171e;border-color:#34343e}.button.full{width:100%;margin-top:12px}.preview-card,.panel{background:linear-gradient(145deg,#17171f,#101016);border:1px solid var(--line);border-radius:12px;box-shadow:0 18px 55px #0003}.preview-card{max-width:510px;margin:0 auto;text-align:left;padding:20px}.preview-top,.player-card-top{display:flex;justify-content:space-between;align-items:center}.rank-tag,.status-chip,.coming{font-size:8px;font-weight:800;letter-spacing:1.3px;color:#ff8292;border:1px solid #ff38544a;background:#ff304b12;padding:7px 9px;border-radius:4px}.preview-main,.player-level-row{display:flex;align-items:center;gap:18px;padding:22px 0}.level-orb{width:76px;height:76px;flex:0 0 76px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:radial-gradient(circle,#32101a 0,#171018 65%);border:2px solid #ff405b;box-shadow:0 0 0 5px #ff304b12,0 0 25px #ff304b22}.level-orb span{font:800 31px/.9 'Barlow Condensed';color:#fff}.level-orb small{font-size:7px;letter-spacing:2px;color:#ff7b8d;margin-top:5px}.preview-stats,.level-info{flex:1;min-width:0}.preview-stats strong{display:block;font-size:11px;letter-spacing:1px}.preview-stats>span,.level-info>small{display:block;color:#858592;font-size:8px;letter-spacing:1px;margin-top:8px}.xp-track{height:6px;border-radius:10px;background:#292932;overflow:hidden;margin-top:11px}.xp-track i{display:block;width:0;height:100%;background:linear-gradient(90deg,#ff6477,#d10d32)}.preview-bottom,.player-metrics{border-top:1px solid var(--line);padding-top:16px;display:flex;justify-content:space-between;gap:10px}.preview-bottom span{font-size:8px;color:#888894;letter-spacing:1px}.preview-bottom b{color:#fff;margin-left:5px}.auth-wrap{width:min(100%,430px);margin:15px auto}.auth-heading{text-align:center;margin-bottom:24px}.auth-heading h1{font-size:58px}.auth-heading p,.dashboard-head p{color:var(--muted);font-size:13px}.auth-form{padding:24px}.auth-form label{display:block;color:#c7c7d0;font-size:11px;font-weight:700;margin:0 0 8px}.auth-form input{width:100%;height:46px;border-radius:6px;border:1px solid #34343f;background:#0b0b10;color:#fff;padding:0 13px;font:13px Inter;outline:none;margin-bottom:18px}.auth-form input:focus{border-color:#ff405b;box-shadow:0 0 0 3px #ff304b18}.form-switch{text-align:center;color:#888894;font-size:11px;margin:18px 0 0}.form-switch a{color:#ff6579;text-decoration:none;font-weight:700}.flash-stack{display:grid;gap:8px;margin-bottom:18px}.flash{padding:12px 14px;border-radius:7px;font-size:12px;border:1px solid var(--line);background:#15151c}.flash.error{border-color:#a62a40;color:#ff9aa8}.flash.success{border-color:#286d4d;color:#9de0bd}.flash.info{color:#c7c7d0}.dashboard-head{display:flex;align-items:end;justify-content:space-between;gap:20px;margin:5px 0 25px}.dashboard-head h1{font-size:58px;margin:13px 0 8px}.dashboard-head p{margin:0}.player-card{padding:22px 24px}.player-level-row{padding:25px 0}.level-info h2{font:800 25px 'Barlow Condensed';letter-spacing:1px;margin:0}.level-info p{font-size:11px;color:var(--muted);margin:5px 0}.player-metrics>div{display:flex;flex-direction:column;gap:5px}.player-metrics strong{font:800 23px 'Barlow Condensed'}.player-metrics span{font-size:8px;letter-spacing:1px;color:#858592}.section-title{margin:31px 0 14px}.section-title h2{font:800 24px 'Barlow Condensed';letter-spacing:1px;margin:5px 0}.feature-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}.feature-card{padding:18px;min-height:155px;position:relative}.feature-icon{font-size:23px;color:#ff5068}.feature-card h3{font:800 18px 'Barlow Condensed';letter-spacing:1px;margin:12px 0 5px}.feature-card p,.notice p{font-size:11px;line-height:1.6;color:#92929f;margin:0;max-width:290px}.coming{display:inline-block;margin-top:13px;font-size:7px;padding:5px 7px}.notice{margin-top:14px;padding:17px 19px;border-color:#5b2933}.notice strong{font-size:9px;letter-spacing:1.5px;color:#ff8797}.notice p{margin-top:7px}.error-state{max-width:480px;margin:40px auto;padding:30px;text-align:center}.error-state h1{font:900 65px 'Barlow Condensed';margin:15px 0}.error-state p{color:var(--muted);font-size:13px;margin-bottom:24px}\n@media(max-width:560px){.page{padding-top:32px}.topbar{height:60px}.hero{margin-top:25px}.hero h1{font-size:64px}.hero-copy{font-size:12px}.preview-card{padding:16px}.preview-bottom span{font-size:7px}.dashboard-head{display:block}.dashboard-head .rank-tag{display:inline-block;margin-top:12px}.dashboard-head h1{font-size:52px}.player-card{padding:17px}.level-orb{width:67px;height:67px;flex-basis:67px}.player-metrics span{font-size:7px}.feature-grid{gap:9px}.feature-card{padding:14px;min-height:160px}.top-user{font-size:10px}.logout-form{margin-left:0}.text-button{font-size:10px}}\n@media(prefers-reduced-motion:no-preference){.panel,.button{transition:transform .18s ease,filter .18s ease}.feature-card:hover{transform:translateY(-2px);border-color:#5a3039}}\n\n/* RepQuest additions */\n.footer{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}\n.footer-credit{font-size:10px;color:#92929f;letter-spacing:.3px}\n.footer-credit a,.privacy-link{color:#ff7184;text-decoration:none}\n.footer-credit a{display:inline-flex;align-items:center;gap:5px;font-weight:800}\n.instagram-icon{width:14px;height:14px}\n.privacy-link{font-size:9px}\n.senpai-card{margin:18px 0 4px;padding:18px;display:flex;align-items:flex-start;gap:15px;border-color:#54303a}\n.senpai-avatar{width:48px;height:48px;flex:0 0 48px;display:grid;place-items:center;border-radius:12px;background:linear-gradient(145deg,#3b1420,#171018);border:1px solid #ff405b;color:#ff8192;font:900 17px 'Barlow Condensed',Impact,sans-serif}\n.senpai-copy{min-width:0}.senpai-copy h3{font:800 20px 'Barlow Condensed',Impact,sans-serif;letter-spacing:1px;margin:6px 0}.senpai-copy p,.senpai-copy small{display:block;color:#a0a0ad;font-size:11px;line-height:1.65;margin:0}.senpai-copy small{margin-top:8px;color:#777783;font-size:9px}\n.privacy-wrap{max-width:700px;margin:0 auto}.privacy-wrap h1{font:900 clamp(42px,9vw,68px)/.95 'Barlow Condensed',Impact,sans-serif;margin:15px 0}.privacy-intro{color:var(--muted);font-size:13px;line-height:1.7}.privacy-panel,.delete-panel{padding:20px;margin-top:16px}.privacy-panel h2,.delete-panel h2{font:800 19px 'Barlow Condensed',Impact,sans-serif;letter-spacing:.6px;margin:18px 0 6px}.privacy-panel h2:first-child{margin-top:0}.privacy-panel p{color:#a0a0ad;font-size:11px;line-height:1.75;margin:0}.delete-panel label{display:block;color:#c7c7d0;font-size:11px;font-weight:700;margin:12px 0 7px}.delete-panel input{width:100%;height:44px;border-radius:6px;border:1px solid #34343f;background:#0b0b10;color:#fff;padding:0 13px;font:13px Inter,system-ui,sans-serif}.button.danger{background:#541321;border-color:#a62a40;color:#fff}.privacy-signin{font-size:12px}.privacy-signin a{color:#ff7184}\n", 'js/app.js': '// Phase 1: install prompt and service-worker registration only.\n// No polling, analytics beacons or background network requests.\nif ("serviceWorker" in navigator) {\n  window.addEventListener("load", () => {\n    navigator.serviceWorker.register("/sw.js").catch((error) => {\n      console.warn("Service worker registration failed:", error);\n    });\n  });\n}\n', 'manifest.json': '{\n  "id": "/",\n  "name": "RepQuest",\n  "short_name": "RepQuest",\n  "description": "Track training, earn XP and level up with RepQuest.",\n  "start_url": "/",\n  "scope": "/",\n  "display": "standalone",\n  "orientation": "portrait",\n  "background_color": "#09090d",\n  "theme_color": "#09090d",\n  "icons": [\n    {\n      "src": "/static/icons/icon-192.svg",\n      "sizes": "192x192",\n      "type": "image/svg+xml",\n      "purpose": "any"\n    },\n    {\n      "src": "/static/icons/icon-512.svg",\n      "sizes": "512x512",\n      "type": "image/svg+xml",\n      "purpose": "any"\n    }\n  ]\n}\n', 'icons/icon-192.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">\n<rect width="192" height="192" rx="38" fill="#09090d"/>\n<path d="M40 40h112v90l-56 28-56-28z" fill="#e51f40"/>\n<path d="M64 116V67h15l17 25 17-25h15v49h-17V94l-15 22-15-22v22z" fill="#fff"/>\n</svg>\n', 'icons/icon-512.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">\n<rect width="512" height="512" rx="100" fill="#09090d"/>\n<path d="M105 105h302v245L256 425 105 350z" fill="#e51f40"/>\n<path d="M168 309V178h41l47 67 47-67h41v131h-46v-60l-42 60-42-60v60z" fill="#fff"/>\n</svg>\n'}
 SERVICE_WORKER = 'const CACHE_NAME = "repquest-shell-v2";\nconst APP_SHELL = [\n  "/",\n  "/static/css/style.css",\n  "/static/js/app.js",\n  "/static/manifest.json",\n  "/static/icons/icon-192.svg",\n  "/static/icons/icon-512.svg"\n];\n\nself.addEventListener("install", (event) => {\n  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));\n  self.skipWaiting();\n});\n\nself.addEventListener("activate", (event) => {\n  event.waitUntil(\n    caches.keys().then((keys) =>\n      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))\n    )\n  );\n  self.clients.claim();\n});\n\n// Cache only the static app shell. Never cache authenticated pages or POST responses.\nself.addEventListener("fetch", (event) => {\n  const request = event.request;\n  const url = new URL(request.url);\n  if (request.method !== "GET" || url.origin !== self.location.origin) return;\n  if (url.pathname.startsWith("/static/")) {\n    event.respondWith(\n      caches.match(request).then((cached) =>\n        cached || fetch(request).then((response) => {\n          if (response.ok) {\n            const copy = response.clone();\n            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));\n          }\n          return response;\n        })\n      )\n    );\n  }\n});\n'
 
-app = Flask(__name__, static_folder=None)
-app.jinja_loader = DictLoader(TEMPLATES)
+REQUIRED_TEMPLATES = (
+    "base.html",
+    "landing.html",
+    "auth.html",
+    "dashboard.html",
+    "privacy.html",
+    "error.html",
+)
+for _template_name in REQUIRED_TEMPLATES:
+    if _template_name not in TEMPLATES:
+        raise RuntimeError(f"Missing required embedded template: {_template_name}")
+
+app = Flask(__name__, static_folder=None, template_folder=None)
+template_loader = DictLoader(TEMPLATES)
+app.jinja_loader = template_loader
+app.jinja_env.loader = template_loader
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY", "dev-only-change-this-before-deploying"),
     SESSION_COOKIE_HTTPONLY=True,
@@ -86,7 +101,11 @@ def add_security_headers(response):
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
     if request.is_secure or app.config.get("SESSION_COOKIE_SECURE"):
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    if current_user.is_authenticated:
+    try:
+        is_authenticated = current_user.is_authenticated
+    except Exception:
+        is_authenticated = False
+    if is_authenticated:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -207,15 +226,63 @@ def health():
     return {"status": "ok"}, 200
 
 
+def render_error_page(code, message):
+    try:
+        return render_template("error.html", code=code, message=message), code
+    except Exception:
+        app.logger.exception("Failed to render error.html for status %s", code)
+        safe_message = escape(message)
+        fallback_html = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            f"<title>{code} — RepQuest</title>"
+            "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;"
+            "background:#09090d;color:#f4f4f6;font-family:Inter,system-ui,sans-serif;padding:24px}"
+            ".card{max-width:480px;width:100%;padding:30px;text-align:center;border-radius:12px;"
+            "background:#121218;border:1px solid #292932}h1{font-size:56px;margin:12px 0;color:#ff304b}"
+            "p{color:#92929f;font-size:14px;margin-bottom:24px}"
+            "a{display:inline-block;padding:12px 20px;border-radius:7px;background:#ff304b;"
+            "color:#fff;text-decoration:none;font-weight:700;font-size:13px}</style></head>"
+            f"<body><section class='card'><h1>{code}</h1><p>{safe_message}</p>"
+            "<a href='/'>Return home</a></section></body></html>"
+        )
+        return Response(fallback_html, status=code, content_type="text/html; charset=utf-8")
+
+
+@app.errorhandler(CSRFError)
+def handle_csrf_error(error):
+    return render_error_page(400, "Your session expired or the form token was invalid. Please try again.")
+
+
+@app.errorhandler(400)
+def bad_request(error):
+    return render_error_page(400, "Bad request. Please check your input and try again.")
+
+
+@app.errorhandler(403)
+def forbidden(error):
+    return render_error_page(403, "You don't have permission to access this page.")
+
+
 @app.errorhandler(404)
 def not_found(error):
-    return render_template("error.html", code=404, message="This page doesn't exist."), 404
+    return render_error_page(404, "This page doesn't exist.")
+
+
+@app.errorhandler(405)
+def method_not_allowed(error):
+    return render_error_page(405, "That action is not allowed here.")
+
+
+@app.errorhandler(413)
+def request_too_large(error):
+    return render_error_page(413, "The submitted request is too large.")
 
 
 @app.errorhandler(500)
 def server_error(error):
     app.logger.exception("Unhandled server error")
-    return render_template("error.html", code=500, message="Something went wrong. Please try again."), 500
+    return render_error_page(500, "Something went wrong. Please try again.")
 
 
 if os.environ.get("RENDER") and not os.environ.get("SECRET_KEY"):
