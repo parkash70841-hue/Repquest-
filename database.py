@@ -113,6 +113,52 @@ DEFAULT_ACHIEVEMENTS = [
     ),
 ]
 
+# Five progressive tiers in each track: 125 additional achievements across 25 categories.
+# Metrics are derived from verified workout, set, PR, and XP records in main.py.
+ACHIEVEMENT_TRACKS = [
+    ("session_milestones", "sessions", "Quest Veteran", "Complete", "⚔", "total_workouts", [3, 10, 25, 50, 100], "workouts"),
+    ("consistency", "consistency", "Consistency Keeper", "Build a best streak of", "◈", "best_streak", [3, 7, 14, 30, 60], "days"),
+    ("streak_mastery", "current_streak", "Streak Guardian", "Maintain a current streak of", "🔥", "current_streak", [3, 5, 7, 14, 30], "days"),
+    ("strength_volume", "volume", "Iron Ledger", "Accumulate", "⬡", "total_volume_kg", [5000, 25000, 50000, 100000, 250000], "kg total volume"),
+    ("cardio_distance", "distance", "Road Conqueror", "Accumulate", "◎", "total_cardio_km", [5, 25, 50, 100, 250], "km"),
+    ("bodyweight", "bodyweight", "Bodyweight Forge", "Log", "▲", "bodyweight_reps", [100, 500, 1000, 2500, 5000], "bodyweight reps"),
+    ("personal_records", "prs", "Limit Breaker", "Set", "✦", "total_prs", [1, 5, 10, 25, 50], "personal records"),
+    ("sets", "sets", "Set Architect", "Complete", "▦", "total_sets", [25, 100, 250, 500, 1000], "sets"),
+    ("repetitions", "reps", "Rep Machine", "Complete", "↻", "total_reps", [100, 500, 1000, 5000, 10000], "reps"),
+    ("training_time", "time", "Time Forged", "Train for", "◷", "total_duration_min", [120, 600, 1500, 3000, 6000], "minutes"),
+    ("exercise_variety", "variety", "Movement Explorer", "Log", "✧", "unique_exercises", [3, 5, 10, 20, 40], "unique exercises"),
+    ("gym_sessions", "gym", "Iron Room Regular", "Complete", "🏋", "gym_workouts", [5, 20, 50, 100, 250], "gym workouts"),
+    ("calisthenics", "calisthenics", "Calisthenics Climber", "Complete", "🤸", "bodyweight_workouts", [3, 10, 25, 50, 100], "bodyweight workouts"),
+    ("cardio_sessions", "cardio_sessions", "Endurance Engine", "Complete", "🏃", "cardio_workouts", [3, 10, 25, 50, 100], "cardio workouts"),
+    ("training_days", "training_days", "Calendar Conqueror", "Train on", "📅", "unique_training_days", [3, 10, 30, 75, 150], "different days"),
+    ("exercise_logs", "exercise_logs", "Exercise Collector", "Log", "📚", "total_exercise_entries", [10, 50, 100, 250, 500], "exercise entries"),
+    ("weighted_sets", "weighted_sets", "Load Bearer", "Complete", "⚖", "weighted_sets", [10, 50, 100, 250, 500], "weighted sets"),
+    ("single_session_volume", "session_volume", "Volume Burst", "Reach", "💥", "max_workout_volume", [500, 1500, 3000, 5000, 10000], "kg in one workout"),
+    ("long_sessions", "long_sessions", "Long Haul", "Complete a workout lasting", "⌛", "max_workout_duration", [20, 30, 45, 60, 90], "minutes"),
+    ("set_density", "session_sets", "Set Storm", "Complete", "🌪", "max_workout_sets", [5, 10, 15, 20, 30], "sets in one workout"),
+    ("rep_density", "session_reps", "Rep Storm", "Complete", "🔁", "max_workout_reps", [25, 50, 100, 150, 200], "reps in one workout"),
+    ("distance_sessions", "session_distance", "Distance Breaker", "Cover", "🛣", "max_workout_distance_km", [1, 3, 5, 10, 21.1], "km in one cardio workout"),
+    ("lift_milestones", "lift_milestones", "Weight Class", "Log a set with", "🏆", "max_exercise_weight", [10, 20, 40, 60, 100], "kg on one set"),
+    ("rep_records", "rep_records", "Rep Specialist", "Complete", "🎯", "max_exercise_reps", [10, 20, 30, 50, 100], "reps in one set"),
+    ("xp_progression", "xp_progression", "XP Hunter", "Earn", "⭐", "total_non_achievement_xp", [500, 2500, 5000, 10000, 25000], "XP from workouts, PRs, and quests"),
+]
+
+_ACHIEVEMENT_TIER_NAMES = ("Rookie", "Adept", "Veteran", "Elite", "Mythic")
+_ACHIEVEMENT_TIER_XP = (40, 60, 90, 130, 180)
+for _category, _slug, _name, _verb, _icon, _metric, _targets, _unit in ACHIEVEMENT_TRACKS:
+    for _tier_index, _target in enumerate(_targets):
+        DEFAULT_ACHIEVEMENTS.append((
+            f"{_slug}_{_tier_index + 1}",
+            f"{_name} · {_ACHIEVEMENT_TIER_NAMES[_tier_index]}",
+            f"{_verb} {_target:g} {_unit}.",
+            _icon,
+            _category,
+            _metric,
+            _target,
+            _ACHIEVEMENT_TIER_XP[_tier_index],
+        ))
+
+
 DEFAULT_CHALLENGES = [
     (
         "daily_session",
