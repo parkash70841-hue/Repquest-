@@ -919,11 +919,22 @@ def _ai_config() -> dict:
         or os.environ.get("OPENAI_API_KEY")
         or ""
     ).strip()
+    groq_api_key = os.environ.get("GROQ_API_KEY", "").strip()
     provider = os.environ.get("AI_PROVIDER", "").strip().lower()
-    if not provider and api_key:
-        provider = "openai" if api_key.startswith("sk-") else "gemini"
-    default_model = "gpt-4o-mini" if provider == "openai" else "gemini-3.5-flash-lite"
-    model = os.environ.get("AI_MODEL", default_model).strip() or default_model
+    if not provider:
+        if api_key:
+            provider = "openai" if api_key.startswith("sk-") else "gemini"
+        elif groq_api_key:
+            provider = "groq"
+    if provider == "groq" and not groq_api_key and api_key:
+        # Preserve compatibility with deployments that intentionally put the Groq key in AI_API_KEY.
+        groq_api_key, api_key = api_key, ""
+    if provider == "groq":
+        default_model = "openai/gpt-oss-20b"
+        model = os.environ.get("GROQ_MODEL", default_model).strip() or default_model
+    else:
+        default_model = "gpt-4o-mini" if provider == "openai" else "gemini-3.5-flash-lite"
+        model = os.environ.get("AI_MODEL", default_model).strip() or default_model
     api_base = os.environ.get("AI_API_BASE", "https://api.openai.com/v1").strip().rstrip("/")
     try:
         read_timeout = float(os.environ.get("AI_TIMEOUT_SECONDS", "15"))
@@ -931,9 +942,10 @@ def _ai_config() -> dict:
         read_timeout = 15.0
     read_timeout = max(5.0, min(30.0, read_timeout))
     return {
-        "configured": bool(api_key),
+        "configured": bool(api_key or groq_api_key),
         "api_key": api_key,
-        "provider": provider or "gemini",
+        "groq_api_key": groq_api_key,
+        "provider": provider or ("groq" if groq_api_key else "gemini"),
         "model": model,
         "api_base": api_base,
         "connect_timeout": 5.0,
@@ -1109,6 +1121,57 @@ def _gemini_thinking_config(model_name: str) -> dict | None:
     return None
 
 
+def _call_groq_senpai(system_prompt: str, user_payload: str, api_key: str, model: str, timeout: float = 15.0) -> tuple[bool, str, int]:
+    """Call Groq's OpenAI-compatible chat-completions endpoint."""
+    try:
+        started = time.monotonic()
+        resp = _http_session.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 700,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=(5.0, max(5.0, min(30.0, timeout))),
+        )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if not resp.ok:
+            detail = _sanitize_log_text(resp.text, api_key, max_len=220)
+            app.logger.warning(
+                "AI Senpai Groq error model=%s status=%s elapsed_ms=%d detail=%s",
+                model, resp.status_code, elapsed_ms, detail,
+            )
+            return False, "", resp.status_code
+        data = resp.json()
+        choices = data.get("choices") or []
+        message = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+        content = (message or {}).get("content") if isinstance(message, dict) else ""
+        content = str(content or "").strip()
+        if not content:
+            app.logger.warning("AI Senpai Groq returned empty content model=%s", model)
+            return False, "", 502
+        app.logger.info("AI Senpai Groq ok model=%s elapsed_ms=%d", model, elapsed_ms)
+        return True, content, 200
+    except requests.Timeout:
+        app.logger.warning("AI Senpai Groq timeout model=%s", model)
+        return False, "", 504
+    except (requests.RequestException, ValueError, TypeError, IndexError, AttributeError) as exc:
+        app.logger.warning(
+            "AI Senpai Groq request/response error model=%s err=%s",
+            model, _sanitize_log_text(type(exc).__name__, api_key),
+        )
+        return False, "", 502
+
+
 def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, str, dict | None, int]:
     """
     Calls configured AI provider (Gemini or OpenAI) for coaching + structured workout extraction.
@@ -1143,7 +1206,17 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
     deadline = started_at + max(24.0, read_t + 10.0)
     raw_text = ""
 
-    if cfg["provider"] == "openai":
+    if cfg["provider"] == "groq":
+        ok, raw_text, groq_status = _call_groq_senpai(
+            system_prompt, user_payload, cfg["groq_api_key"], cfg["model"], read_t,
+        )
+        if not ok:
+            if groq_status == 429:
+                return False, "AI Senpai has reached Groq's current usage limit. Please try again later.", None, 429
+            if groq_status == 504:
+                return False, "AI Senpai timed out waiting for Groq. Please try again.", None, 504
+            return False, "AI Senpai is temporarily unable to reach its AI provider. Please try again later.", None, 503
+    elif cfg["provider"] == "openai":
         try:
             t0 = time.monotonic()
             resp = _http_session.post(
@@ -1189,7 +1262,7 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
             "gemini-3.5-flash-lite",
             "gemini-flash-latest",
         ]))
-        retryable_statuses = {429, 500, 502, 503, 504}
+        retryable_statuses = {500, 502, 503, 504}
         last_status = None
         last_err_msg = ""
         timed_out = False
@@ -1263,7 +1336,9 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
                     if attempt < max_attempts and (deadline - time.monotonic()) > 4.0:
                         time.sleep(0.8 * attempt)
                         continue
-                    return False, "Unable to reach the AI service right now. Please try again later.", None, 502
+                    last_status = 502
+                    last_err_msg = "Gemini network request failed"
+                    break
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
 
@@ -1328,7 +1403,28 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
             if last_status != 404:
                 break
 
+        # Use Groq only when Gemini is unavailable (quota, transient server/network error, or timeout).
+        groq_attempted = False
+        groq_status = None
+        if (
+            not raw_text
+            and cfg.get("groq_api_key")
+            and (timed_out or last_status in (None, 429, 500, 502, 503, 504))
+        ):
+            groq_attempted = True
+            groq_ok, groq_text, groq_status = _call_groq_senpai(
+                system_prompt, user_payload, cfg["groq_api_key"],
+                os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b",
+                min(read_t, 15.0),
+            )
+            if groq_ok:
+                raw_text = groq_text
+
         if not raw_text:
+            if groq_attempted:
+                if groq_status == 429:
+                    return False, "Gemini is unavailable and Groq has also reached its current usage limit. Please try again later.", None, 429
+                return False, "AI Senpai is temporarily unavailable from both Gemini and Groq. Please try again later.", None, 503
             if timed_out and last_status is None:
                 return False, "AI Senpai timed out waiting for Gemini. Please try again in a moment.", None, 504
             if last_status in (400, 401, 403):
