@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import time
@@ -59,6 +60,7 @@ CARDIO_KEYWORDS = (
 _AI_RATE_WINDOW_SEC = 600
 _AI_RATE_MAX_REQ = 15
 _ai_rate_buckets: dict[str, deque] = defaultdict(deque)
+_http_session = requests.Session()
 
 # RepQuest is intentionally packaged into three source files:
 # main.py (routes + AI-first workout parser + RPG engine + embedded UI/PWA),
@@ -88,6 +90,8 @@ for _tpl in REQUIRED_TEMPLATES:
         raise RuntimeError(f"Missing required embedded template: {_tpl}")
 
 app = Flask(__name__, static_folder=None, template_folder=None)
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(name)s: %(message)s")
+app.logger.setLevel(logging.INFO)
 _template_loader = DictLoader(TEMPLATES)
 app.jinja_loader = _template_loader
 app.jinja_env.loader = _template_loader
@@ -921,13 +925,32 @@ def _ai_config() -> dict:
     default_model = "gpt-4o-mini" if provider == "openai" else "gemini-3.5-flash-lite"
     model = os.environ.get("AI_MODEL", default_model).strip() or default_model
     api_base = os.environ.get("AI_API_BASE", "https://api.openai.com/v1").strip().rstrip("/")
+    try:
+        read_timeout = float(os.environ.get("AI_TIMEOUT_SECONDS", "15"))
+    except ValueError:
+        read_timeout = 15.0
+    read_timeout = max(5.0, min(30.0, read_timeout))
     return {
         "configured": bool(api_key),
         "api_key": api_key,
         "provider": provider or "gemini",
         "model": model,
         "api_base": api_base,
+        "connect_timeout": 5.0,
+        "read_timeout": read_timeout,
     }
+
+
+def _sanitize_log_text(text: str, secret: str = "", max_len: int = 240) -> str:
+    """Safely truncate and redact any API keys or secrets before writing to logs."""
+    cleaned = str(text or "")
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = re.sub(r"(AIza[0-9A-Za-z_-]{10,}|sk-[0-9A-Za-z_-]{10,})", "[REDACTED]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
 
 
 def _check_ai_rate_limit(user_id: str) -> bool:
@@ -1077,14 +1100,23 @@ def _sanitize_ai_workout_preview(raw_obj: dict, source_text: str) -> dict | None
     }
 
 
-def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, str, dict | None]:
+def _gemini_thinking_config(model_name: str) -> dict | None:
+    low = (model_name or "").lower()
+    if "2.5" in low:
+        return {"thinkingBudget": 0}
+    if any(tag in low for tag in ("flash", "gemini-3", "gemini-4")):
+        return {"thinkingLevel": "low"}
+    return None
+
+
+def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, str, dict | None, int]:
     """
     Calls configured AI provider (Gemini or OpenAI) for coaching + structured workout extraction.
-    Returns (ok, reply_text, optional_workout_preview).
+    Returns (ok, reply_text, optional_workout_preview, http_status).
     """
     cfg = _ai_config()
     if not cfg["configured"]:
-        return False, "AI Senpai coaching requires AI_API_KEY in server environment variables.", None
+        return False, "AI Senpai coaching requires AI_API_KEY in server environment variables.", None, 503
 
     today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     system_prompt = (
@@ -1105,9 +1137,16 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
     if context_text:
         user_payload = f"USER WORKOUT DATA SUMMARY (actual database records):\n{context_text}\n\nUSER MESSAGE:\n{prompt}"
 
-    try:
-        if cfg["provider"] == "openai":
-            resp = requests.post(
+    connect_t = cfg["connect_timeout"]
+    read_t = cfg["read_timeout"]
+    started_at = time.monotonic()
+    deadline = started_at + max(24.0, read_t + 10.0)
+    raw_text = ""
+
+    if cfg["provider"] == "openai":
+        try:
+            t0 = time.monotonic()
+            resp = _http_session.post(
                 f"{cfg['api_base']}/chat/completions",
                 headers={
                     "Authorization": f"Bearer {cfg['api_key']}",
@@ -1120,97 +1159,194 @@ def call_ai_senpai(prompt: str, context_text: str | None = None) -> tuple[bool, 
                         {"role": "user", "content": user_payload},
                     ],
                     "temperature": 0.4,
-                    "max_tokens": 900,
+                    "max_tokens": 700,
                     "response_format": {"type": "json_object"},
                 },
-                timeout=22,
+                timeout=(connect_t, read_t),
             )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             if not resp.ok:
-                app.logger.warning("AI provider returned HTTP %s", resp.status_code)
-                return False, "AI Senpai encountered a provider error. Please try again shortly.", None
+                snippet = _sanitize_log_text(resp.text, cfg["api_key"])
+                app.logger.warning(
+                    "AI Senpai OpenAI error model=%s status=%s elapsed_ms=%d body=%s",
+                    cfg["model"], resp.status_code, elapsed_ms, snippet,
+                )
+                status_out = 429 if resp.status_code == 429 else 502
+                return False, "AI Senpai encountered a provider error. Please try again shortly.", None, status_out
             raw_text = (resp.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-        else:
-            candidate_models = list(dict.fromkeys([
-                cfg["model"],
-                "gemini-3.5-flash-lite",
-                "gemini-flash-latest",
-                "gemini-2.5-flash-lite",
-                "gemini-2.5-flash",
-            ]))
-            last_status = None
-            last_err_msg = ""
-            raw_text = ""
+        except requests.Timeout:
+            app.logger.warning("AI Senpai OpenAI timeout model=%s timeout=%.1fs", cfg["model"], read_t)
+            return False, "AI Senpai timed out waiting for a response. Please try again.", None, 504
+        except requests.RequestException as exc:
+            app.logger.warning(
+                "AI Senpai OpenAI network error model=%s err=%s",
+                cfg["model"], _sanitize_log_text(str(exc), cfg["api_key"]),
+            )
+            return False, "Unable to reach the AI service right now. Please try again later.", None, 502
+    else:
+        candidate_models = list(dict.fromkeys([
+            cfg["model"],
+            "gemini-3.5-flash-lite",
+            "gemini-flash-latest",
+        ]))
+        retryable_statuses = {429, 500, 502, 503, 504}
+        last_status = None
+        last_err_msg = ""
+        timed_out = False
 
-            for model_name in candidate_models:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{model_name}:generateContent"
-                )
-                body = {
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-                    "generationConfig": {
-                        "temperature": 0.4,
-                        "maxOutputTokens": 900,
-                        "responseMimeType": "application/json",
-                    },
-                }
-                resp = requests.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": cfg["api_key"],
-                    },
-                    json=body,
-                    timeout=22,
-                )
-                if resp.status_code == 400 and "responseMimeType" in resp.text:
-                    body["generationConfig"].pop("responseMimeType", None)
-                    resp = requests.post(
+        for model_name in candidate_models:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent"
+            )
+            gen_config: dict = {
+                "maxOutputTokens": 700,
+                "responseMimeType": "application/json",
+            }
+            thinking_cfg = _gemini_thinking_config(model_name)
+            if thinking_cfg:
+                gen_config["thinkingConfig"] = thinking_cfg
+
+            body = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                "generationConfig": gen_config,
+            }
+
+            max_attempts = 2
+            attempt = 0
+            compat_retried = False
+
+            while attempt < max_attempts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 1.5:
+                    timed_out = True
+                    break
+
+                attempt_read_t = min(read_t, max(3.0, remaining))
+                attempt += 1
+                t0 = time.monotonic()
+
+                try:
+                    resp = _http_session.post(
                         url,
                         headers={
                             "Content-Type": "application/json",
                             "x-goog-api-key": cfg["api_key"],
                         },
                         json=body,
-                        timeout=22,
+                        timeout=(min(connect_t, attempt_read_t), attempt_read_t),
                     )
+                except requests.Timeout as exc:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    timed_out = True
+                    app.logger.warning(
+                        "AI Senpai Gemini timeout model=%s attempt=%d/%d elapsed_ms=%d err=%s",
+                        model_name, attempt, max_attempts, elapsed_ms,
+                        _sanitize_log_text(type(exc).__name__, cfg["api_key"]),
+                    )
+                    if attempt < max_attempts and (deadline - time.monotonic()) > 4.0:
+                        time.sleep(0.8 * attempt)
+                        continue
+                    break
+                except requests.RequestException as exc:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    app.logger.warning(
+                        "AI Senpai Gemini network error model=%s attempt=%d/%d elapsed_ms=%d err=%s",
+                        model_name, attempt, max_attempts, elapsed_ms,
+                        _sanitize_log_text(f"{type(exc).__name__}: {exc}", cfg["api_key"]),
+                    )
+                    if attempt < max_attempts and (deadline - time.monotonic()) > 4.0:
+                        time.sleep(0.8 * attempt)
+                        continue
+                    return False, "Unable to reach the AI service right now. Please try again later.", None, 502
+
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
 
                 if resp.ok:
-                    parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                    raw_text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    data = resp.json()
+                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    raw_text = "\n".join(
+                        p.get("text", "") for p in parts if p.get("text") and not p.get("thought")
+                    ).strip()
+                    if not raw_text:
+                        raw_text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    app.logger.info(
+                        "AI Senpai Gemini ok model=%s status=%s elapsed_ms=%d",
+                        model_name, resp.status_code, elapsed_ms,
+                    )
                     break
 
                 last_status = resp.status_code
                 try:
-                    last_err_msg = (resp.json().get("error") or {}).get("message") or ""
+                    err_obj = resp.json().get("error") or {}
+                    raw_err = err_obj.get("message") or resp.text
                 except Exception:
-                    last_err_msg = resp.text[:160]
+                    raw_err = resp.text
+                last_err_msg = _sanitize_log_text(raw_err, cfg["api_key"], max_len=220)
+
                 app.logger.warning(
-                    "Gemini API error (%s) HTTP %s: %s", model_name, last_status, last_err_msg
+                    "AI Senpai Gemini error model=%s attempt=%d/%d status=%s elapsed_ms=%d detail=%s",
+                    model_name, attempt, max_attempts, last_status, elapsed_ms, last_err_msg,
                 )
-                # Try next fallback model only on 404 (model not found)
-                if last_status != 404:
-                    break
 
-            if not raw_text:
-                if last_status in (400, 401, 403):
-                    return False, f"AI API key error (HTTP {last_status}): {last_err_msg or 'Check that AI_API_KEY is valid in Render.'}", None
-                if last_status == 429:
-                    return False, "AI Senpai quota limit reached (HTTP 429). Wait a minute and try again.", None
-                return False, f"AI Senpai error (HTTP {last_status or 'unknown'}): {last_err_msg or 'Please verify AI_API_KEY and AI_MODEL.'}", None
+                # Strip optional config fields if a specific Gemini model rejects them with HTTP 400
+                if last_status == 400 and not compat_retried:
+                    stripped = False
+                    low_err = last_err_msg.lower()
+                    if "thinking" in low_err and "thinkingConfig" in body["generationConfig"]:
+                        body["generationConfig"].pop("thinkingConfig", None)
+                        stripped = True
+                    if "responsemimetype" in low_err and "responseMimeType" in body["generationConfig"]:
+                        body["generationConfig"].pop("responseMimeType", None)
+                        stripped = True
+                    if stripped:
+                        compat_retried = True
+                        attempt -= 1
+                        continue
 
-        parsed_json = _extract_json_block(raw_text)
-        if parsed_json:
-            reply_text = str(parsed_json.get("reply") or "").strip() or "I've processed your message."
-            preview = _sanitize_ai_workout_preview(parsed_json.get("workout_preview"), prompt)
-            return True, reply_text, preview
-        return (True, raw_text, None) if raw_text else (False, "AI Senpai returned an empty response.", None)
-    except requests.Timeout:
-        return False, "AI Senpai timed out waiting for a response. Please try again.", None
-    except requests.RequestException:
-        app.logger.exception("AI Senpai request failed")
-        return False, "Unable to reach the AI service right now. Please try again later.", None
+                # Retry transient rate-limit / server errors with bounded backoff
+                if last_status in retryable_statuses and attempt < max_attempts:
+                    retry_after = 0.0
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "0"))
+                    except ValueError:
+                        retry_after = 0.0
+                    delay = min(max(retry_after, 0.8 * attempt), 2.5)
+                    if (deadline - time.monotonic()) > (delay + 3.0):
+                        time.sleep(delay)
+                        continue
+                break
+
+            if raw_text:
+                break
+            # Fall back to next candidate model only on 404 (model unavailable)
+            if last_status != 404:
+                break
+
+        if not raw_text:
+            if timed_out and last_status is None:
+                return False, "AI Senpai timed out waiting for Gemini. Please try again in a moment.", None, 504
+            if last_status in (400, 401, 403):
+                return False, f"AI API key or config error (HTTP {last_status}). Please check AI_API_KEY in Render.", None, 502
+            if last_status == 429:
+                return False, "AI Senpai rate limit reached (HTTP 429). Please wait a minute and try again.", None, 429
+            if last_status in (500, 502, 503, 504):
+                return False, f"Gemini service is temporarily busy (HTTP {last_status}). Please try again shortly.", None, 503
+            return False, f"AI Senpai error (HTTP {last_status or 'unknown'}). Please try again.", None, 502
+
+    parsed_json = _extract_json_block(raw_text)
+    if parsed_json:
+        reply_text = str(parsed_json.get("reply") or "").strip() or "I've processed your message."
+        preview = _sanitize_ai_workout_preview(parsed_json.get("workout_preview"), prompt)
+        return True, reply_text, preview, 200
+    if raw_text:
+        return True, raw_text, None, 200
+    return False, "AI Senpai returned an empty response.", None, 502
 
 
 # ==============================================================================
@@ -1717,18 +1853,18 @@ def api_senpai():
 
     if cfg["configured"]:
         context_text = build_senpai_context(db, uid)
-        ok, ai_reply, ai_preview = call_ai_senpai(prompt, context_text=context_text)
+        ok, ai_reply, ai_preview, ai_status = call_ai_senpai(prompt, context_text=context_text)
         if ok:
             reply_text = ai_reply
             workout_preview = ai_preview or local_preview
         elif local_preview:
             reply_text = (
-                "I parsed your workout locally while the AI service was unavailable. "
+                "I parsed your workout locally while the AI service was temporarily unavailable. "
                 "Review the preview below and tap Confirm & Save."
             )
             workout_preview = local_preview
         else:
-            return jsonify({"error": ai_reply}), 502
+            return jsonify({"error": ai_reply}), ai_status
     else:
         if local_preview:
             ex_summary = ", ".join(
